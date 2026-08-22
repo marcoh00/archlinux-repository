@@ -47,6 +47,9 @@ Commands:
                          are built first, in list order. Dependencies are not
                          pinned – they resolve against the current state of
                          the repositories and the AUR.
+                         Every built package's commit is reported as
+                         "COMMIT <pkg> <sha>"; outdated pins produce a WARNING
+                         naming the latest commit.
   build-repo DIR NAME    Create repository database NAME from packages in DIR
 EOF
 }
@@ -150,6 +153,24 @@ parse_pkg_spec() {
     fi
 }
 
+# Report which commit of an AUR package was built, so that it can be pinned
+# in AUR_PACKAGES later, and warn when a pinned package is no longer at the
+# current head of its repository (making updates visible in the build log).
+report_pkg_commit() {
+    local pkg=$1 dir=$2 pinned_commit=${3:-}
+    local built latest
+    built=$(git -C "${dir}" rev-parse HEAD)
+    log "COMMIT ${pkg} ${built}"
+
+    # The AUR advertises HEAD twice, so only look at the first line.
+    latest=$(git ls-remote "${AUR_URL}/${pkg}.git" HEAD | awk 'NR == 1 { print $1 }') || true
+    if [[ -z ${latest} ]]; then
+        log "WARNING: could not determine latest commit of ${pkg} – freshness not verified"
+    elif [[ -n ${pinned_commit} && ${built} != "${latest}" ]]; then
+        log "WARNING: ${pkg} was pinned to ${built}, but commit ${latest} is available – consider updating AUR_PACKAGES"
+    fi
+}
+
 # Build an AUR package at a fixed git commit instead of current master.
 build_pinned_aur_package() {
     local pkg=$1 commit=$2
@@ -167,6 +188,7 @@ build_pinned_aur_package() {
         # Guard against unexpected resolution: HEAD must really be the wanted commit.
         [[ $(git rev-parse HEAD) == "${commit}"* ]] ||
             die "Checked out $(git rev-parse HEAD) but expected ${commit} for ${pkg}"
+        report_pkg_commit "${pkg}" . "${commit}"
         build_pkgbuild_dir .
     )
 }
@@ -198,8 +220,21 @@ cmd_build_aur() {
         GIT_PAGER=cat PACKAGER="${PACKAGER}" \
             paru --noconfirm --skipreview --mflags "${mflags}" -Sa "${unpinned[@]}"
 
-        find "${CLONE_DIR}" -type f \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
-            -exec mv -vt "${FULL_ARTIFACTS}" {} +
+        # Collect only each target's own artifacts (NOT those of dependency
+        # packages paru may have built along the way) and report the commits
+        # the packages were built from.
+        local pkg dir
+        for pkg in "${unpinned[@]}"; do
+            dir="${CLONE_DIR}/${pkg}"
+            if [[ ! -d ${dir} ]]; then
+                log "WARNING: ${pkg}: expected clone ${dir} not found (split package?)"
+                continue
+            fi
+            find "${dir}" -maxdepth 1 -type f \
+                \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
+                -exec mv -vt "${FULL_ARTIFACTS}" {} +
+            report_pkg_commit "${pkg}" "${dir}"
+        done
     fi
 }
 
