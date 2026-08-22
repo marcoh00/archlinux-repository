@@ -1,0 +1,13 @@
+# Host is Arch + podman, workflow declares ubuntu-latest but all real work
+# happens inside the Arch builder container, so any image with docker/buildx is fine.
+-P ubuntu-latest=catthehacker/ubuntu:act-latest
+# podman socket (act auto-detected it, be explicit)
+--container-daemon-socket=unix:///run/user/1000/podman/podman.sock
+# needed for podman/buildah inside the job container (docker run --privileged)
+--container-options=--privileged
+# bind workspace so output/ survives on host
+--bind
+# re-use containers to keep ccache? optional
+# --reuse
+# Replace the real GH release with a local validator that stages to act-release/<tag>/
+--local-repository=softprops/action-gh-release@v2=.github/actions/mock-gh-release

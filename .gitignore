@@ -5,3 +5,6 @@ pkg/
 src/
 pubkey.asc
 signing-key-priv.asc
+act-release/
+.secrets
+.env.act
