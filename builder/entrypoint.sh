@@ -12,6 +12,8 @@ set -euo pipefail
 BUILDER_USER="${BUILDER_USER:-builder}"
 PACKAGER="${PACKAGER:-GitHub Actions Packager <github@example.com>}"
 ARTIFACTS_DIR="output"
+AUR_URL="${AUR_URL:-https://aur.archlinux.org}"
+CLONE_DIR="${HOME}/.cache/paru/clone"
 
 MAKEPKG_FLAGS=(-c -C -f)
 REPO_ADD_FLAGS=()
@@ -37,7 +39,14 @@ The exported public key is written to <artifacts>/pubkey.asc.
 
 Commands:
   build-package DIR...   Build one or more directories containing a PKGBUILD
-  build-aur NAME...      Build AUR packages using paru
+                         (dependencies, including AUR packages, are resolved
+                         by paru)
+  build-aur NAME...      Build AUR packages using paru. Entries may optionally
+                         be pinned to a commit of the AUR package repository
+                         as NAME@COMMIT (e.g. foo@a2d92f2...); pinned packages
+                         are built first, in list order. Dependencies are not
+                         pinned – they resolve against the current state of
+                         the repositories and the AUR.
   build-repo DIR NAME    Create repository database NAME from packages in DIR
 EOF
 }
@@ -93,46 +102,14 @@ init_signing() {
     fi
 }
 
-install_deps() {
-    local -a deps=()
-    mapfile -t deps < <(
-        makepkg --printsrcinfo |
-            # .SRCINFO fields are indented with tabs
-            awk -F' = ' '/^[[:space:]]*(make|check)?depends = / { print $2 }' |
-            awk '!seen[$0]++'
-    )
-    if ((${#deps[@]})); then
-        log "Installing dependencies: ${deps[*]}"
-        sudo pacman -Syu --needed --noconfirm -- "${deps[@]}"
-    else
-        log "PKGBUILD declares no dependencies"
-    fi
-}
-
-add_keys() {
-    local -a keys=()
-    mapfile -t keys < <(makepkg --printsrcinfo | awk -F' = ' '/^[[:space:]]*validpgpkeys = / { print $2 }')
-    local key attempt
-    for key in "${keys[@]}"; do
-        for attempt in 1 2 3; do
-            log "Receiving source verification key ${key} (attempt ${attempt})"
-            if gpg --batch --recv-keys "${key}"; then
-                break
-            elif ((attempt == 3)); then
-                die "Could not receive key ${key}"
-            fi
-            sleep 5
-        done
-    done
-}
-
-build_one_package() {
+# Build one directory containing a PKGBUILD via paru. Paru performs full
+# dependency resolution – repository AND recursive AUR dependencies – and,
+# with -i, installs what was built so later builds can resolve it as a
+# dependency. Built package files are collected into ${FULL_ARTIFACTS}.
+build_pkgbuild_dir() {
     local dir=$1
     cd "${dir}"
     log "Building package in ${dir}"
-
-    install_deps
-    add_keys
 
     if [[ -x ./prepare.sh ]]; then
         log "Running prepare.sh"
@@ -140,10 +117,10 @@ build_one_package() {
     fi
 
     # GIT_PAGER: some PKGBUILDs (e.g. grub) invoke git log, which would open a pager.
-    GIT_PAGER=cat PACKAGER="${PACKAGER}" makepkg "${MAKEPKG_FLAGS[@]}"
+    local mflags="${MAKEPKG_FLAGS[*]}"
+    GIT_PAGER=cat PACKAGER="${PACKAGER}" \
+        paru --noconfirm --skipreview --mflags "${mflags}" -Bi "${PWD}"
 
-    # Install what was just built so subsequent builds resolve it as a dependency.
-    sudo pacman -U --noconfirm -- ./*.pkg.tar.zst
     mv -v ./*.pkg.tar.* "${FULL_ARTIFACTS}/"
 }
 
@@ -153,26 +130,77 @@ cmd_build_package() {
     for dir in "$@"; do
         [[ -f ${dir}/PKGBUILD ]] || die "No PKGBUILD found in ${dir}"
         (
-            build_one_package "${dir}"
+            build_pkgbuild_dir "${dir}"
         )
     done
 }
 
+# Split a build-aur entry into PKG_NAME / PKG_COMMIT (empty if unpinned).
+# Entries look like "name" or "name@<git commit>", e.g. foo@a2d92f21dec9...
+parse_pkg_spec() {
+    local spec=$1
+    PKG_NAME=${spec%@*}
+    PKG_COMMIT=""
+    if [[ ${spec} == *@* ]]; then
+        PKG_COMMIT=${spec##*@}
+        [[ -n ${PKG_NAME} ]] ||
+            die "Malformed package spec '${spec}': empty package name"
+        [[ ${PKG_COMMIT} =~ ^[0-9a-fA-F]{7,64}$ ]] ||
+            die "Malformed commit in '${spec}': '${PKG_COMMIT}' is not a git commit hash (expected hex, 7-64 characters, e.g. foo@a2d92f21dec9d466b9e1b473364aab142e24da11)"
+    fi
+}
+
+# Build an AUR package at a fixed git commit instead of current master.
+build_pinned_aur_package() {
+    local pkg=$1 commit=$2
+    local dir="${CLONE_DIR}/${pkg}"
+
+    log "Fetching AUR package ${pkg} at pinned commit ${commit}"
+    rm -rf "${dir}"
+    git clone --quiet "${AUR_URL}/${pkg}.git" "${dir}" ||
+        die "Failed to clone AUR repository of ${pkg} (does the package exist?)"
+
+    (
+        cd "${dir}"
+        git checkout --quiet --detach "${commit}" ||
+            die "Could not check out ${commit} for ${pkg} (commit unknown to the repository?)"
+        # Guard against unexpected resolution: HEAD must really be the wanted commit.
+        [[ $(git rev-parse HEAD) == "${commit}"* ]] ||
+            die "Checked out $(git rev-parse HEAD) but expected ${commit} for ${pkg}"
+        build_pkgbuild_dir .
+    )
+}
+
 cmd_build_aur() {
     (($#)) || die "build-aur requires at least one package name"
-    log "Building AUR packages: $*"
 
     sudo pacman -Syu --noconfirm
 
-    # paru wants all makepkg flags in one comma/space separated string.
-    local mflags="${MAKEPKG_FLAGS[*]}"
-    GIT_PAGER=cat PACKAGER="${PACKAGER}" \
-        paru --noconfirm --skipreview --mflags "${mflags}" -Sa "$@"
+    # Pinned entries are built immediately (list order), so that later builds
+    # can resolve them as dependencies. Unpinned entries keep using paru,
+    # which sorts them and their dependencies among themselves.
+    local -a unpinned=()
+    local spec
+    for spec in "$@"; do
+        parse_pkg_spec "${spec}"
+        if [[ -n ${PKG_COMMIT} ]]; then
+            build_pinned_aur_package "${PKG_NAME}" "${PKG_COMMIT}"
+        else
+            unpinned+=("${spec}")
+        fi
+    done
 
-    local clone_dir="${HOME}/.cache/paru/clone"
-    [[ -d ${clone_dir} ]] || die "paru clone directory not found: ${clone_dir}"
-    find "${clone_dir}" -type f \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
-        -exec mv -vt "${FULL_ARTIFACTS}" {} +
+    if ((${#unpinned[@]})); then
+        log "Building AUR packages: ${unpinned[*]}"
+
+        # paru wants all makepkg flags in one comma/space separated string.
+        local mflags="${MAKEPKG_FLAGS[*]}"
+        GIT_PAGER=cat PACKAGER="${PACKAGER}" \
+            paru --noconfirm --skipreview --mflags "${mflags}" -Sa "${unpinned[@]}"
+
+        find "${CLONE_DIR}" -type f \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
+            -exec mv -vt "${FULL_ARTIFACTS}" {} +
+    fi
 }
 
 sanitize_repo_files() {
@@ -272,4 +300,7 @@ main() {
     esac
 }
 
-main "$@"
+# Allow sourcing this script for testing individual functions.
+if [[ ${BASH_SOURCE[0]} == "${0}" ]]; then
+    main "$@"
+fi

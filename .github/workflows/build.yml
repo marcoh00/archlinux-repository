@@ -24,6 +24,14 @@ env:
   REPO_NAME: marcoh00pkgs
   RELEASE_TAG: current
   # Packages to build from the AUR, one per line.
+  #
+  # To protect against AUR tampering, entries may be pinned to a concrete git
+  # commit of the package's AUR repository by appending "@<commit>", e.g.
+  #   ttf-ms-fonts@a2d92f21dec9d466b9e1b473364aab142e24da11
+  # Pinned packages are built first (in list order); unpinned ones follow
+  # current master via paru. Get a package's current commit with:
+  #   git ls-remote https://aur.archlinux.org/<pkg>.git HEAD | awk 'NR == 1 { print $1 }'
+  # (or browse https://aur.archlinux.org/packages/<pkg> -> "View changes").
   AUR_PACKAGES: |
     ttf-ms-fonts
     quickemu
