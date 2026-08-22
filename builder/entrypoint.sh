@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+#
+# entrypoint.sh — build Arch Linux packages from local PKGBUILD directories or
+# from the AUR (via paru), and assemble a pacman repository from built packages.
+# Packages and repository databases are GPG-signed whenever a signing key is
+# available (via $GPG_SIGNING_KEY or --key-id).
+#
+# Usage: entrypoint.sh [options] <command> [command args...]
+
+set -euo pipefail
+
+BUILDER_USER="${BUILDER_USER:-builder}"
+PACKAGER="${PACKAGER:-GitHub Actions Packager <github@example.com>}"
+ARTIFACTS_DIR="output"
+
+MAKEPKG_FLAGS=(-c -C -f)
+REPO_ADD_FLAGS=()
+KEY_ID=""
+
+log() { printf '[entrypoint] %s\n' "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: entrypoint.sh [options] <command> [args]
+
+Options:
+  --artifacts DIR   Directory where package files are collected (default: output)
+  --packager WHO    PACKAGER recorded in built packages (default: env PACKAGER)
+  --key-id ID       Sign with an already available GPG key (fingerprint or
+                    key ID) instead of importing $GPG_SIGNING_KEY
+
+Signing: if $GPG_SIGNING_KEY contains an armored private key (and neither
+--key-id was given nor a key imported yet), it is imported and used to sign
+packages and repository databases. Without a key, artifacts stay unsigned.
+The exported public key is written to <artifacts>/pubkey.asc.
+
+Commands:
+  build-package DIR...   Build one or more directories containing a PKGBUILD
+  build-aur NAME...      Build AUR packages using paru
+  build-repo DIR NAME    Create repository database NAME from packages in DIR
+EOF
+}
+
+# The workspace is usually owned by the CI host user; take it over so that
+# makepkg/paru/repo-add (running as ${BUILDER_USER}) can write to it.
+ensure_writable() {
+    sudo chown -R "${BUILDER_USER}:${BUILDER_USER}" .
+}
+
+init_signing() {
+    if [[ -z ${KEY_ID} && -n ${GPG_SIGNING_KEY:-} ]]; then
+        log "Importing signing key from GPG_SIGNING_KEY"
+        rm -rf "${HOME}/.gnupg"
+        install -d -m 700 "${HOME}/.gnupg"
+        gpg --batch --quiet --import <<<"${GPG_SIGNING_KEY}"
+        # Use the full primary-key fingerprint (short IDs are rejected by
+        # newer gpg versions for --import-ownertrust).
+        KEY_ID="$(gpg --batch --with-colons --list-secret-keys |
+            awk -F: '$1 == "sec" { getline; if ($1 == "fpr") { print $10; exit } }')"
+        [[ -n ${KEY_ID} ]] || die "Could not determine key ID of imported key"
+    fi
+
+    if [[ -z ${KEY_ID} ]]; then
+        log "No signing key configured – artifacts will be unsigned"
+        return 0
+    fi
+
+    # Normalize the key reference (key ID, fingerprint, uid, ...) to the full
+    # primary-key fingerprint, which gpg requires for --import-ownertrust.
+    KEY_ID="$(gpg --batch --with-colons --list-keys "${KEY_ID}" |
+        awk -F: '$1 == "fpr" { print $10; exit }')"
+    [[ -n ${KEY_ID} ]] || die "Signing key not found in keyring"
+    log "Signing enabled (key ${KEY_ID})"
+
+    MAKEPKG_FLAGS+=(--sign --key "${KEY_ID}")
+    REPO_ADD_FLAGS+=(--sign --key "${KEY_ID}")
+
+    # Trust the key ultimately in the builder keyring (needed for signing
+    # without interactive confirmation).
+    printf '%s:6:\n' "${KEY_ID}" | gpg --batch --import-ownertrust
+
+    mkdir -p "${ARTIFACTS_DIR}"
+    gpg --armor --export "${KEY_ID}" >"${ARTIFACTS_DIR}/pubkey.asc"
+
+    # Make pacman's keyring trust this key so that installing freshly built
+    # (signed) packages below succeeds. Failures here must not abort the run,
+    # e.g. when the key is already known from an earlier invocation.
+    if [[ -d /etc/pacman.d/gnupg ]]; then
+        sudo env GNUPGHOME=/etc/pacman.d/gnupg gpg --batch --import "${ARTIFACTS_DIR}/pubkey.asc" || true
+        printf '%s:6:\n' "${KEY_ID}" |
+            sudo env GNUPGHOME=/etc/pacman.d/gnupg gpg --batch --import-ownertrust || true
+    fi
+}
+
+install_deps() {
+    local -a deps=()
+    mapfile -t deps < <(
+        makepkg --printsrcinfo |
+            # .SRCINFO fields are indented with tabs
+            awk -F' = ' '/^[[:space:]]*(make|check)?depends = / { print $2 }' |
+            awk '!seen[$0]++'
+    )
+    if ((${#deps[@]})); then
+        log "Installing dependencies: ${deps[*]}"
+        sudo pacman -Syu --needed --noconfirm -- "${deps[@]}"
+    else
+        log "PKGBUILD declares no dependencies"
+    fi
+}
+
+add_keys() {
+    local -a keys=()
+    mapfile -t keys < <(makepkg --printsrcinfo | awk -F' = ' '/^[[:space:]]*validpgpkeys = / { print $2 }')
+    local key attempt
+    for key in "${keys[@]}"; do
+        for attempt in 1 2 3; do
+            log "Receiving source verification key ${key} (attempt ${attempt})"
+            if gpg --batch --recv-keys "${key}"; then
+                break
+            elif ((attempt == 3)); then
+                die "Could not receive key ${key}"
+            fi
+            sleep 5
+        done
+    done
+}
+
+build_one_package() {
+    local dir=$1
+    cd "${dir}"
+    log "Building package in ${dir}"
+
+    install_deps
+    add_keys
+
+    if [[ -x ./prepare.sh ]]; then
+        log "Running prepare.sh"
+        ./prepare.sh
+    fi
+
+    # GIT_PAGER: some PKGBUILDs (e.g. grub) invoke git log, which would open a pager.
+    GIT_PAGER=cat PACKAGER="${PACKAGER}" makepkg "${MAKEPKG_FLAGS[@]}"
+
+    # Install what was just built so subsequent builds resolve it as a dependency.
+    sudo pacman -U --noconfirm -- ./*.pkg.tar.zst
+    mv -v ./*.pkg.tar.* "${FULL_ARTIFACTS}/"
+}
+
+cmd_build_package() {
+    (($#)) || die "build-package requires at least one directory"
+    local dir
+    for dir in "$@"; do
+        [[ -f ${dir}/PKGBUILD ]] || die "No PKGBUILD found in ${dir}"
+        (
+            build_one_package "${dir}"
+        )
+    done
+}
+
+cmd_build_aur() {
+    (($#)) || die "build-aur requires at least one package name"
+    log "Building AUR packages: $*"
+
+    sudo pacman -Syu --noconfirm
+
+    # paru wants all makepkg flags in one comma/space separated string.
+    local mflags="${MAKEPKG_FLAGS[*]}"
+    GIT_PAGER=cat PACKAGER="${PACKAGER}" \
+        paru --noconfirm --skipreview --mflags "${mflags}" -Sa "$@"
+
+    local clone_dir="${HOME}/.cache/paru/clone"
+    [[ -d ${clone_dir} ]] || die "paru clone directory not found: ${clone_dir}"
+    find "${clone_dir}" -type f \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
+        -exec mv -vt "${FULL_ARTIFACTS}" {} +
+}
+
+sanitize_repo_files() {
+    # Sanitize file names: colons etc. break consumers like GH Releases (which
+    # replace them), leaving the database referencing non-existent files.
+    shopt -s nullglob
+    local pkg name sane
+    for pkg in ./*.pkg.tar.zst; do
+        name=${pkg##*/}
+        sane=${name//[^A-Za-z0-9._-]/.}
+        if [[ ${name} != "${sane}" ]]; then
+            mv -v "${name}" "${sane}"
+        fi
+        # Keep signatures next to their renamed package.
+        if [[ -e ${name}.sig && ${name} != "${sane}" ]]; then
+            mv -v "${name}.sig" "${sane}.sig"
+        fi
+    done
+}
+
+cmd_build_repo() {
+    local repo_dir=$1 db_name=$2
+    [[ -d ${repo_dir} ]] || die "Repository directory not found: ${repo_dir}"
+    [[ -n ${db_name} ]] || die "build-repo requires a database name"
+
+    cd "${repo_dir}"
+    sanitize_repo_files
+
+    shopt -s nullglob
+    local -a packages=(./*.pkg.tar.zst)
+    ((${#packages[@]})) || die "No package files found in ${repo_dir}"
+
+    log "Creating repository database ${db_name} with ${#packages[@]} packages"
+    repo-add "${REPO_ADD_FLAGS[@]}" "${db_name}.db.tar.zst" "${packages[@]}"
+
+    if ((${#REPO_ADD_FLAGS[@]})); then
+        [[ -f ${db_name}.db.tar.zst.sig ]] || die "Database was not signed"
+    fi
+}
+
+main() {
+    while (($#)); do
+        case $1 in
+            --artifacts)
+                ARTIFACTS_DIR=$2
+                shift 2
+                ;;
+            --packager)
+                PACKAGER=$2
+                shift 2
+                ;;
+            --key-id)
+                KEY_ID=$2
+                shift 2
+                ;;
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            --* | -*)
+                die "Unknown option: $1 (see --help)"
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+
+    (($#)) || die "No command given (see --help)"
+    local command=$1
+    shift
+
+    ensure_writable
+    ROOT=$(pwd)
+    FULL_ARTIFACTS="${ROOT}/${ARTIFACTS_DIR}"
+    init_signing
+
+    case ${command} in
+        build-package)
+            sudo mkdir -p "${FULL_ARTIFACTS}"
+            sudo chown "${BUILDER_USER}:${BUILDER_USER}" "${FULL_ARTIFACTS}"
+            cmd_build_package "$@"
+            ;;
+        build-aur)
+            sudo mkdir -p "${FULL_ARTIFACTS}"
+            sudo chown "${BUILDER_USER}:${BUILDER_USER}" "${FULL_ARTIFACTS}"
+            cmd_build_aur "$@"
+            ;;
+        build-repo)
+            (($# == 2)) || die "build-repo requires exactly two arguments: DIR NAME"
+            cmd_build_repo "$@"
+            ;;
+        *)
+            usage
+            die "Unknown command: ${command}"
+            ;;
+    esac
+}
+
+main "$@"

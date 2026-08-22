@@ -1,67 +1,136 @@
 #
-name: Create and publish Arch Linux packages
+# Builds the builder container image and immediately uses exactly this image
+# (pinned by digest) to build all AUR packages and assemble the pacman
+# repository published as GitHub release. Building and consuming the image
+# within the same workflow run removes any drift between image creation and
+# package building.
+#
+name: Build and publish Arch Linux package repository
 
-# Configures this workflow to run every time a change is pushed to the branch called `release`.
 on:
-  push:
-    tags:
-      - current
   schedule:
     - cron: "0 4 * * *"
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "builder/**"
+      - ".github/workflows/build.yml"
+    tags:
+      - current
 
-# Defines two custom environment variables for the workflow. These are used for the Container registry domain, and a name for the Docker image that this workflow builds.
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+  PACKAGER: "archlinux-ostree-experiments <marco@wuthoehle.de>"
+  REPO_NAME: marcoh00pkgs
+  RELEASE_TAG: current
+  # Packages to build from the AUR, one per line.
+  AUR_PACKAGES: |
+    ttf-ms-fonts
+    quickemu
+    visual-studio-code-bin
+    protonup-qt
+    tex-fmt
+    linux-arctis-manager
+    bootc
+    sunshine
+    wezterm-git
 
-# There is a single job in this workflow. It's configured to run on the latest available version of Ubuntu.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write  # publish the release
+  packages: write  # push the builder image to ghcr.io
+  id-token: write  # artifact attestations
+  attestations: write  # artifact attestations
+
 jobs:
-  build-packages-publish-repo:
+  build-and-publish:
     runs-on: ubuntu-latest
-    # Sets the permissions granted to the `GITHUB_TOKEN` for the actions in this job.
-    permissions:
-      contents: write
+    timeout-minutes: 180
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Compute builder image names
+        id: image
+        run: |
+          repo=${GITHUB_REPOSITORY,,}   # ghcr.io requires lowercase
+          echo "name=ghcr.io/${repo}" >> "$GITHUB_OUTPUT"
+          echo "tagged=ghcr.io/${repo}:${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # CACHE_BUST makes sure no stale cached layers are used, so the image
+      # always reflects the current state of the Arch Linux mirrors.
+      - name: Build and push builder image
+        id: build-image
+        uses: docker/build-push-action@v6
+        with:
+          context: builder
+          file: builder/Containerfile
+          push: true
+          tags: |
+            ${{ steps.image.outputs.tagged }}
+            ${{ steps.image.outputs.name }}:latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          build-args: |
+            CACHE_BUST=${{ github.run_id }}
+
+      - name: Generate artifact attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build-image.outputs.digest }}
+          push-to-registry: true
+
       - name: Build packages from AUR
-        id: build
-        uses: marcoh00/archlinux-builder@main
-        with:
-          action: "build-aur"
-          target: |
-            ttf-ms-fonts
-            quickemu
-            visual-studio-code-bin
-            protonup-qt
-            tex-fmt
-            linux-arctis-manager
-            bootc
-            sunshine
-            wezterm-git
-          artifacts: "output"
-          packager: "archlinux-ostree-experiments <marco@wuthoehle.de>"
-          gpgsign: "${{ secrets.GPG_KEY_PEM_2026 }}"
-      - name: Create repository
-        id: repo
-        uses: marcoh00/archlinux-builder@main
-        with:
-          action: "build-repo"
-          target: "output"
-          artifacts: "marcoh00pkgs"
-          gpgsign: "${{ secrets.GPG_KEY_PEM_2026 }}"
-      - name: Upload release
-        id: release
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_KEY_PEM_2026 }}
+        run: |
+          # word splitting on AUR_PACKAGES is intended (one package name per line)
+          # shellcheck disable=SC2086
+          docker run --rm \
+            -v "$PWD":/work \
+            -e PACKAGER -e GPG_SIGNING_KEY -e MAKEFLAGS="-j$(nproc)" \
+            "${{ steps.image.outputs.name }}@${{ steps.build-image.outputs.digest }}" \
+            build-aur $AUR_PACKAGES
+
+      - name: Create repository database
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_KEY_PEM_2026 }}
+        run: |
+          docker run --rm \
+            -v "$PWD":/work \
+            -e PACKAGER -e GPG_SIGNING_KEY \
+            "${{ steps.image.outputs.name }}@${{ steps.build-image.outputs.digest }}" \
+            build-repo output "$REPO_NAME"
+
+      - name: Publish repository release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: current
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             output/*.pkg.tar.zst
             output/*.pkg.tar.zst.sig
             output/*.db
+            output/*.db.sig
             output/*.db.tar.zst
+            output/*.db.tar.zst.sig
             output/*.files
             output/*.files.tar.zst
+            output/*.files.tar.zst.sig
+            output/pubkey.asc

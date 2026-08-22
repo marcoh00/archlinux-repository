@@ -1,0 +1,69 @@
+# syntax=docker/dockerfile:1
+FROM docker.io/library/archlinux:latest AS aurbuilder
+
+# Invalidate all layers below on every build so each run starts from a fresh
+# mirror sync. Without this, cached layers could ship outdated packages and
+# reintroduce dependency drift between image creation and package building.
+ARG CACHE_BUST=0
+
+RUN <<EOR
+set -euxo pipefail
+
+pacman-key --init
+pacman -Syu --noconfirm
+pacman -S --noconfirm base-devel git sudo cargo
+
+useradd -m -s /bin/bash builder
+
+# Build paru (AUR helper) and collect it for the final stage
+mkdir /pkg /build
+cd /build
+git clone https://aur.archlinux.org/paru.git
+chown -R builder:builder paru
+(
+    cd paru
+    sudo -u builder makepkg
+)
+mv -v paru/*.pkg.tar.zst /pkg/
+rm -rf /build/paru
+rm -f /pkg/*-debug-*.pkg.tar.zst
+EOR
+
+
+FROM docker.io/library/archlinux:latest
+
+ARG NODEJS_PACKAGE="nodejs-lts-krypton"
+ARG ADDITIONAL_PACKAGES=""
+
+RUN --mount=type=bind,from=aurbuilder,source=/pkg,target=/pkg,ro <<EOR
+set -euxo pipefail
+
+pacman-key --init
+# Full upgrade instead of partial refresh (-Sy alone risks mixed-version states)
+pacman -Syu --noconfirm
+
+# Contains fixes (python,...,boost-libs) for broken AUR PKGBUILDs that fail to specify their dependencies correctly
+pacman -S --noconfirm \
+    base base-devel sudo make just \
+    python python-pip python-jinja pipewire boost boost-libs \
+    "${NODEJS_PACKAGE}" npm yarn \
+    podman buildah skopeo fuse-overlayfs \
+    less git ostree sbsigntools ${ADDITIONAL_PACKAGES}
+
+# Install prebuilt paru from the first stage
+pacman -U --noconfirm /pkg/*.pkg.tar.zst
+
+# Builder user with passwordless sudo for dependency installation
+useradd -m -s /bin/bash builder
+echo "builder ALL=(ALL:ALL) NOPASSWD: ALL" > /etc/sudoers.d/99-allow-builder
+
+rm -rf /var/cache/*
+mkdir /work
+EOR
+
+WORKDIR /work
+USER builder
+
+COPY --chmod=755 entrypoint.sh /usr/local/bin/entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
