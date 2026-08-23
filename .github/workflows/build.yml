@@ -32,6 +32,10 @@ env:
   # current master via paru. Get a package's current commit with:
   #   git ls-remote https://aur.archlinux.org/<pkg>.git HEAD | awk 'NR == 1 { print $1 }'
   # (or browse https://aur.archlinux.org/packages/<pkg> -> "View changes").
+  #
+  # AUR dependencies that paru has to build along the way are published as
+  # part of the repository automatically (a repo must be self-contained);
+  # the build log reports every package's commit ("COMMIT <pkg> <sha>").
   AUR_PACKAGES: |
     ttf-ms-fonts
     quickemu

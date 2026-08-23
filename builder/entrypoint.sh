@@ -46,7 +46,9 @@ Commands:
                          as NAME@COMMIT (e.g. foo@a2d92f2...); pinned packages
                          are built first, in list order. Dependencies are not
                          pinned – they resolve against the current state of
-                         the repositories and the AUR.
+                         the repositories and the AUR – but AUR dependencies
+                         built along the way are published as well, keeping
+                         the repository self-contained.
                          Every built package's commit is reported as
                          "COMMIT <pkg> <sha>"; outdated pins produce a WARNING
                          naming the latest commit.
@@ -201,6 +203,7 @@ cmd_build_aur() {
     # Pinned entries are built immediately (list order), so that later builds
     # can resolve them as dependencies. Unpinned entries keep using paru,
     # which sorts them and their dependencies among themselves.
+    local -A handled=()
     local -a unpinned=()
     local spec
     for spec in "$@"; do
@@ -209,33 +212,50 @@ cmd_build_aur() {
             build_pinned_aur_package "${PKG_NAME}" "${PKG_COMMIT}"
         else
             unpinned+=("${spec}")
+            log "Building AUR package ${spec}"
         fi
+        handled["${PKG_NAME}"]=1
     done
 
     if ((${#unpinned[@]})); then
-        log "Building AUR packages: ${unpinned[*]}"
-
         # paru wants all makepkg flags in one comma/space separated string.
         local mflags="${MAKEPKG_FLAGS[*]}"
         GIT_PAGER=cat PACKAGER="${PACKAGER}" \
             paru --noconfirm --skipreview --mflags "${mflags}" -Sa "${unpinned[@]}"
-
-        # Collect only each target's own artifacts (NOT those of dependency
-        # packages paru may have built along the way) and report the commits
-        # the packages were built from.
-        local pkg dir
-        for pkg in "${unpinned[@]}"; do
-            dir="${CLONE_DIR}/${pkg}"
-            if [[ ! -d ${dir} ]]; then
-                log "WARNING: ${pkg}: expected clone ${dir} not found (split package?)"
-                continue
-            fi
-            find "${dir}" -maxdepth 1 -type f \
-                \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
-                -exec mv -vt "${FULL_ARTIFACTS}" {} +
-            report_pkg_commit "${pkg}" "${dir}"
-        done
     fi
+
+    # Collect the artifacts of every explicitly listed target and report the
+    # commits they were built from.
+    local pkg dir
+    for pkg in "${unpinned[@]}"; do
+        dir="${CLONE_DIR}/${pkg}"
+        if [[ ! -d ${dir} ]]; then
+            log "WARNING: ${pkg}: expected clone ${dir} not found (split package?)"
+            continue
+        fi
+        find "${dir}" -maxdepth 1 -type f \
+            \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
+            -exec mv -vt "${FULL_ARTIFACTS}" {} +
+        report_pkg_commit "${pkg}" "${dir}"
+    done
+
+    # Whatever remains in the clone tree now belongs to AUR dependency
+    # packages that paru had to build along the way. Publish those too – a
+    # repository must be self-contained, otherwise its packages could not be
+    # installed at all – and report their commits for the pinning ledger.
+    local dep_dir base
+    shopt -s nullglob
+    for dep_dir in "${CLONE_DIR}"/*/; do
+        [[ -d ${dep_dir}.git ]] || continue
+        base=${dep_dir%/}
+        base=${base##*/}
+        [[ -z ${handled[${base}]:-} ]] || continue
+        find "${dep_dir}" -maxdepth 1 -type f \
+            \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
+            -exec mv -vt "${FULL_ARTIFACTS}" {} +
+        report_pkg_commit "${base}" "${dep_dir%/}"
+    done
+    shopt -u nullglob
 }
 
 sanitize_repo_files() {
