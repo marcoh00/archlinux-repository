@@ -43,7 +43,7 @@ env:
     protonup-qt
     tex-fmt
     linux-arctis-manager
-    bootc
+    bootc@d70402f6e1ad01dbc5abc3a06f1ea5f22fa8c682
     sunshine
     wezterm-git
 
