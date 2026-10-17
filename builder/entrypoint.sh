@@ -129,6 +129,33 @@ build_pkgbuild_dir() {
     mv -v ./*.pkg.tar.* "${FULL_ARTIFACTS}/"
 }
 
+# AUR dependency packages (e.g. libselinux/libsepol for a locally built bootc)
+# remain in the paru clone tree after a build: publish those too – a repository
+# must be self-contained, otherwise its packages could not be installed at all
+# – and report their commits for the pinning ledger.
+#
+# Arguments: names of packages whose artifacts were already collected (so the
+# clone directories of explicitly listed targets are not moved a second time).
+collect_aur_dependency_packages() {
+    local -A handled=()
+    local name dep_dir base
+    for name in "$@"; do
+        handled["${name}"]=1
+    done
+    shopt -s nullglob
+    for dep_dir in "${CLONE_DIR}"/*/; do
+        [[ -d ${dep_dir}.git ]] || continue
+        base=${dep_dir%/}
+        base=${base##*/}
+        [[ -z ${handled[${base}]:-} ]] || continue
+        find "${dep_dir}" -maxdepth 1 -type f \
+            \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
+            -exec mv -vt "${FULL_ARTIFACTS}" {} +
+        report_pkg_commit "${base}" "${dep_dir%/}"
+    done
+    shopt -u nullglob
+}
+
 cmd_build_package() {
     (($#)) || die "build-package requires at least one directory"
     local dir
@@ -138,6 +165,10 @@ cmd_build_package() {
             build_pkgbuild_dir "${dir}"
         )
     done
+    # Dependencies paru resolved from the AUR (e.g. libselinux/libsepol for
+    # bootc) were built along the way – publish them so the repository stays
+    # self-contained.
+    collect_aur_dependency_packages
 }
 
 # Split a build-aur entry into PKG_NAME / PKG_COMMIT (empty if unpinned).
@@ -239,23 +270,7 @@ cmd_build_aur() {
         report_pkg_commit "${pkg}" "${dir}"
     done
 
-    # Whatever remains in the clone tree now belongs to AUR dependency
-    # packages that paru had to build along the way. Publish those too – a
-    # repository must be self-contained, otherwise its packages could not be
-    # installed at all – and report their commits for the pinning ledger.
-    local dep_dir base
-    shopt -s nullglob
-    for dep_dir in "${CLONE_DIR}"/*/; do
-        [[ -d ${dep_dir}.git ]] || continue
-        base=${dep_dir%/}
-        base=${base##*/}
-        [[ -z ${handled[${base}]:-} ]] || continue
-        find "${dep_dir}" -maxdepth 1 -type f \
-            \( -name '*.pkg.tar.zst' -o -name '*.pkg.tar.zst.sig' \) \
-            -exec mv -vt "${FULL_ARTIFACTS}" {} +
-        report_pkg_commit "${base}" "${dep_dir%/}"
-    done
-    shopt -u nullglob
+    collect_aur_dependency_packages "${!handled[@]}"
 }
 
 sanitize_repo_files() {
