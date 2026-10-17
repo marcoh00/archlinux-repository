@@ -37,14 +37,14 @@ env:
   # part of the repository automatically (a repo must be self-contained);
   # the build log reports every package's commit ("COMMIT <pkg> <sha>").
   AUR_PACKAGES: |
-    ttf-ms-fonts
-    quickemu
+    ttf-ms-fonts@4b3621d776c7090b7d42ff53e1aa0170e16477e5
+    quickemu@fc67e1f3c674aec312c5501e6a2444858792984a
     visual-studio-code-bin
     protonup-qt
-    tex-fmt
-    linux-arctis-manager
+    tex-fmt@ee925d90b77db919100f6b7c67b6aa06a080d4c1
+    linux-arctis-manager@1359ae82ee80cd6401e47c9c2c82a3cac2d75a1b
     sunshine
-    wezterm-git
+    wezterm-git@33286bd9f22ed09224308d81991090a49185d175
 
   # Local PKGBUILD directories (e.g. bootc/, currently the pinned AUR snapshot
   # is outdated upstream) to build via the "build-package" command instead of
