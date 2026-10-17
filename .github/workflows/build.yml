@@ -43,9 +43,13 @@ env:
     protonup-qt
     tex-fmt
     linux-arctis-manager
-    bootc@d70402f6e1ad01dbc5abc3a06f1ea5f22fa8c682
     sunshine
     wezterm-git
+
+  # Local PKGBUILD directories (e.g. bootc/, currently the pinned AUR snapshot
+  # is outdated upstream) to build via the "build-package" command instead of
+  # from the AUR. Whatever paru resolves from the AUR as their dependencies is
+  # published along the way, so the repository stays self-contained.
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -113,6 +117,16 @@ jobs:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.build-image.outputs.digest }}
           push-to-registry: true
+
+      - name: Build local packages
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_KEY_PEM_2026 }}
+        run: |
+          docker run --rm \
+            -v "$PWD":/work \
+            -e PACKAGER -e GPG_SIGNING_KEY -e MAKEFLAGS="-j$(nproc)" \
+            "${{ steps.image.outputs.tagged }}" \
+            build-package bootc
 
       - name: Build packages from AUR
         env:
